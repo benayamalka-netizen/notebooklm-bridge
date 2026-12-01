@@ -361,7 +361,7 @@ async def _normalize_audio(path: Path) -> tuple[Path, str]:
     return normalized, "audio/mpeg"
 
 
-YOUTUBE_RE = re.compile(r"^https?://(?:www\.)?(?:youtube\.com|youtu\.be)(?:/|$)", re.I)
+YOUTUBE_RE = re.compile(r"^https?://(?:(?:www|m)\.)?(?:youtube\.com|youtu\.be)(?:/|$)", re.I)
 
 
 def _youtube_fallback_error(exc: Exception) -> bool:
