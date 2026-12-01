@@ -458,6 +458,7 @@ async def transcribe(req: TranscribeRequest):
                 raise RuntimeError("קובץ השמע ריק או קטן מדי לעיבוד")
             normalized, mime = await _normalize_audio(path)
             if normalized != path:
+                print(f"audio normalized to mp3: {path.name}", flush=True)
                 path.unlink(missing_ok=True)
                 path = normalized
             notebook_id = await target_notebook(c, req.notebookId, req.notebookTitle)
@@ -505,6 +506,7 @@ async def add_source(req: SourceRequest):
         except Exception as exc:
             if not (req.url and YOUTUBE_RE.match(req.url) and _youtube_fallback_error(exc)):
                 raise
+            print(f"YouTube URL import rejected; trying audio fallback: {type(exc).__name__}: {exc}"[:500], flush=True)
             workdir = Path(tempfile.mkdtemp(prefix="nlm-youtube-"))
             try:
                 audio = await _download_youtube_audio(req.url, workdir)
