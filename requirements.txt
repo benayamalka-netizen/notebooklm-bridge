@@ -2,3 +2,4 @@ notebooklm-py[headless]
 fastapi
 uvicorn[standard]
 httpx
+yt-dlp
