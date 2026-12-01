@@ -335,6 +335,67 @@ async def _download(http: httpx.AsyncClient, url: str, dest: Path) -> str:
     return content_type
 
 
+async def _normalize_audio(path: Path) -> tuple[Path, str]:
+    """Convert uploaded recordings to a conservative MP3 format NotebookLM accepts."""
+    if not shutil.which("ffmpeg"):
+        return path, AUDIO_TYPES.get(path.suffix.lower(), "audio/mpeg")
+    normalized = path.with_name(f"{path.stem}-normalized.mp3")
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(path), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k",
+        str(normalized), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.communicate()
+        raise RuntimeError("המרת קובץ השמע נמשכה יותר מדי זמן. נסו קובץ קצר יותר או MP3 תקין.")
+    if proc.returncode != 0 or not normalized.exists() or normalized.stat().st_size < 1024:
+        detail = (stderr or b"").decode("utf-8", "replace")[-500:]
+        normalized.unlink(missing_ok=True)
+        raise RuntimeError("קובץ השמע פגום או בפורמט שלא ניתן להמיר ל-MP3" + (f": {detail}" if detail else ""))
+    if normalized.stat().st_size > 500 * 1024 * 1024:
+        normalized.unlink(missing_ok=True)
+        raise RuntimeError("קובץ השמע גדול מדי לאחר ההמרה (מעל 500MB)")
+    return normalized, "audio/mpeg"
+
+
+YOUTUBE_RE = re.compile(r"^https?://(?:(?:www|m)\.)?(?:youtube\.com|youtu\.be)(?:/|$)", re.I)
+
+
+def _youtube_fallback_error(exc: Exception) -> bool:
+    message = f"{type(exc).__name__}: {exc}".lower()
+    return any(term in message for term in ("sourceadderr", "unsupported", "video is unavailable",
+        "video too old", "could not process", "failed to add source", "source add"))
+
+
+async def _download_youtube_audio(url: str, dest_dir: Path) -> Path:
+    """Fallback for public/old YouTube links that NotebookLM's URL importer rejects."""
+    if not shutil.which("yt-dlp") or not shutil.which("ffmpeg"):
+        raise RuntimeError("קישור YouTube נדחה על ידי NotebookLM, ומנוע ההמרה אינו מותקן בגשר")
+    template = str(dest_dir / "youtube-audio.%(ext)s")
+    proc = await asyncio.create_subprocess_exec(
+        "yt-dlp", "--no-playlist", "--no-warnings", "--no-progress",
+        "-f", "bestaudio/best", "-x", "--audio-format", "mp3",
+        "--postprocessor-args", "ffmpeg:-ac 1 -ar 16000 -b:a 64k",
+        "-o", template, url,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=600)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.communicate()
+        raise RuntimeError("הורדת השמע מ-YouTube חרגה מעשר דקות")
+    candidates = list(dest_dir.glob("youtube-audio.*"))
+    audio = next((p for p in candidates if p.suffix.lower() == ".mp3" and p.is_file()), None)
+    if proc.returncode != 0 or not audio or audio.stat().st_size < 1024:
+        detail = (stderr or stdout or b"").decode("utf-8", "replace")[-500:]
+        raise RuntimeError("NotebookLM לא קיבל את קישור YouTube וגם הורדת השמע החלופית נכשלה" + (f": {detail}" if detail else ""))
+    return audio
+
+
 def _merge_wavs(parts: list[Path], dest: Path) -> None:
     import wave
     with wave.open(str(parts[0]), "rb") as first:
@@ -393,7 +454,13 @@ async def transcribe(req: TranscribeRequest):
                                     shutil.copyfileobj(fh, out, 1 << 20)
                     for p in parts:
                         p.unlink(missing_ok=True)
-            mime = AUDIO_TYPES.get(ext)
+            if not path.exists() or path.stat().st_size < 1024:
+                raise RuntimeError("קובץ השמע ריק או קטן מדי לעיבוד")
+            normalized, mime = await _normalize_audio(path)
+            if normalized != path:
+                print(f"audio normalized to mp3: {path.name}", flush=True)
+                path.unlink(missing_ok=True)
+                path = normalized
             notebook_id = await target_notebook(c, req.notebookId, req.notebookTitle)
             source = await _dropping_failed(c, notebook_id, c.sources.add_file(notebook_id, path, mime, wait=True, wait_timeout=SOURCE_WAIT_SECONDS, title=req.title))
             return await _fulltext(c, notebook_id, source.id)
@@ -434,7 +501,22 @@ async def add_source(req: SourceRequest):
         else:
             # אתרים, יוטיוב, קובצי PDF ושמע בכתובת ציבורית — NotebookLM מוריד בעצמו
             adding = c.sources.add_url(notebook_id, req.url, wait=True, wait_timeout=SOURCE_WAIT_SECONDS, title=req.title)
-        source = await _dropping_failed(c, notebook_id, adding)
+        try:
+            source = await _dropping_failed(c, notebook_id, adding)
+        except Exception as exc:
+            if not (req.url and YOUTUBE_RE.match(req.url) and _youtube_fallback_error(exc)):
+                raise
+            print(f"YouTube URL import rejected; trying audio fallback: {type(exc).__name__}: {exc}"[:500], flush=True)
+            workdir = Path(tempfile.mkdtemp(prefix="nlm-youtube-"))
+            try:
+                audio = await _download_youtube_audio(req.url, workdir)
+                source = await _dropping_failed(
+                    c, notebook_id,
+                    c.sources.add_file(notebook_id, audio, "audio/mpeg", wait=True,
+                                       wait_timeout=SOURCE_WAIT_SECONDS, title=req.title or "YouTube"),
+                )
+            finally:
+                shutil.rmtree(workdir, ignore_errors=True)
         return await _fulltext(c, notebook_id, source.id)
 
     return {"jobId": _new_job("source", run)}
@@ -678,4 +760,5 @@ async def notebook_artifacts(notebook_id: str):
 async def health():
     # the reason a login failed (exception text only, never credentials) helps fix it from afar
     return {"ok": True, "auth": app.state.client is not None, "mode": app.state.auth_mode,
+            "ffmpeg": shutil.which("ffmpeg") is not None, "youtubeFallback": shutil.which("yt-dlp") is not None,
             **({"error": app.state.auth_error} if app.state.client is None and app.state.auth_error else {})}
