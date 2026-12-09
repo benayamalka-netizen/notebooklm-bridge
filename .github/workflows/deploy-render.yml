@@ -20,5 +20,12 @@ jobs:
             echo "::warning::RENDER_DEPLOY_HOOK is not set; deploy it from the Render dashboard"
             exit 0
           fi
-          curl -fsS -X POST "$HOOK" --retry 3 --retry-delay 10 > /dev/null
+          # the secret is sometimes saved with extra text around the address (a label, a doubled https://,
+          # spaces or a line break), which made curl fail: the deploy-hook address is taken out of it
+          URL=$(printf '%s' "$HOOK" | grep -oE 'https://api\.render\.com/deploy/srv-[A-Za-z0-9]+\?key=[A-Za-z0-9_-]+' | tail -n 1 || true)
+          if [ -z "$URL" ]; then
+            echo "::error::RENDER_DEPLOY_HOOK has no Render deploy-hook address in it (https://api.render.com/deploy/srv-…?key=…). Copy it again from Render → notebooklm-bridge → Settings → Deploy Hook and save it in the repo's secrets."
+            exit 1
+          fi
+          curl -fsS -X POST "$URL" --retry 3 --retry-delay 10 > /dev/null
           echo "Render deploy triggered"
