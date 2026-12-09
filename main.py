@@ -56,7 +56,7 @@ from typing import Any
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from notebooklm import NotebookLMClient
 from notebooklm import auth as nlm_auth
 from notebooklm import paths as nlm_paths
@@ -732,18 +732,51 @@ def artifact_signature(nb: str, kind: str, aid: str, exp: int) -> str:
     return hmac.new(TOKEN.encode(), f"{nb}:{kind}:{aid}:{exp}".encode(), hashlib.sha256).hexdigest()
 
 
+PREVIEW_KINDS = {"slide_deck", "infographic"}
+
+
+def make_preview(src: Path, kind: str, width: int) -> bytes:
+    """תמונה קטנה (JPEG) של תוצר: השקף השני של מצגת (הראשון הוא רק כותרת), או תמונת הסיכום מוקטנת."""
+    import fitz  # PyMuPDF: נטען רק כשמבקשים תצוגה מקדימה
+
+    doc = fitz.open(str(src))
+    try:
+        page = doc[1] if kind == "slide_deck" and len(doc) > 1 else doc[0]
+        scale = width / max(page.rect.width, 1)
+        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+        return pix.tobytes(output="jpg", jpg_quality=82)
+    finally:
+        doc.close()
+
+
 @app.get("/artifacts/{notebook_id}/{kind}/{artifact_id}")
-async def artifact_file(notebook_id: str, kind: str, artifact_id: str, exp: int, sig: str):
-    """קישור חתום וקבוע לתוצר: מוריד אותו מ-NotebookLM כשצריך, כך שהוא לא הולך לאיבוד כשהשרת מתאתחל."""
+async def artifact_file(notebook_id: str, kind: str, artifact_id: str, exp: int, sig: str, preview: int | None = None):
+    """קישור חתום וקבוע לתוצר: מוריד אותו מ-NotebookLM כשצריך, כך שהוא לא הולך לאיבוד כשהשרת מתאתחל.
+    עם preview=<רוחב>: תמונה קטנה של מצגת או של תמונת סיכום, שאפשר לצייר בדפדפן (לפלייר של שיעור)."""
     if exp < time.time() or not secrets.compare_digest(sig, artifact_signature(notebook_id, kind, artifact_id, exp)):
         raise HTTPException(status_code=403, detail="link expired or invalid")
     if kind not in STUDIO_KINDS or kind == "mind_map":
         raise HTTPException(status_code=400, detail="unknown kind")
     ext, mime = STUDIO_KINDS[kind]
-    out = ARTIFACT_CACHE / f"{hashlib.sha256(f'{notebook_id}:{kind}:{artifact_id}'.encode()).hexdigest()}{ext}"
+    base = hashlib.sha256(f'{notebook_id}:{kind}:{artifact_id}'.encode()).hexdigest()
+    out = ARTIFACT_CACHE / f"{base}{ext}"
     if not out.exists() or out.stat().st_size == 0:
         await download_artifact(client(), notebook_id, kind, artifact_id, out)
-    return FileResponse(out, media_type=mime, filename=f"{kind}{ext}")
+    if preview is None:
+        return FileResponse(out, media_type=mime, filename=f"{kind}{ext}")
+    if kind not in PREVIEW_KINDS:
+        raise HTTPException(status_code=400, detail="no preview for this kind")
+    width = max(160, min(int(preview), 1200))
+    small = ARTIFACT_CACHE / f"{base}.p{width}.jpg"
+    if not small.exists() or small.stat().st_size == 0:
+        try:
+            small.write_bytes(await asyncio.to_thread(make_preview, out, kind, width))
+        except Exception as e:  # a broken file shouldn't take the page down: the app draws a plain card instead
+            print(f"[preview] {kind} {artifact_id}: {e}", flush=True)
+            raise HTTPException(status_code=500, detail="preview failed")
+    # the link is already signed, so any page may draw it (the flyer is drawn on a canvas in the browser)
+    return Response(small.read_bytes(), media_type="image/jpeg",
+                    headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/notebooks/{notebook_id}/artifacts", dependencies=[Depends(require_token)])
