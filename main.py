@@ -371,29 +371,60 @@ def _youtube_fallback_error(exc: Exception) -> bool:
 
 
 async def _download_youtube_audio(url: str, dest_dir: Path) -> Path:
-    """Fallback for public/old YouTube links that NotebookLM's URL importer rejects."""
+    """Fallback for YouTube URLs rejected by NotebookLM; optionally authenticate yt-dlp with admin cookies."""
     if not shutil.which("yt-dlp") or not shutil.which("ffmpeg"):
         raise RuntimeError("קישור YouTube נדחה על ידי NotebookLM, ומנוע ההמרה אינו מותקן בגשר")
-    template = str(dest_dir / "youtube-audio.%(ext)s")
-    proc = await asyncio.create_subprocess_exec(
+
+    cookie_value = os.getenv("YOUTUBE_COOKIES_BASE64", "").strip()
+    if cookie_value:
+        try:
+            import base64
+            cookie_text = base64.b64decode(cookie_value, validate=True).decode("utf-8")
+        except Exception as exc:
+            raise RuntimeError("הגדרת YOUTUBE_COOKIES_BASE64 אינה תקינה; יש להזין קובץ cookies בפורמט Netscape בקידוד Base64") from exc
+    else:
+        cookie_text = os.getenv("YOUTUBE_COOKIES", "")
+
+    cookie_path = None
+    args = [
         "yt-dlp", "--no-playlist", "--no-warnings", "--no-progress",
+        "--retries", "3", "--fragment-retries", "3",
         "-f", "bestaudio/best", "-x", "--audio-format", "mp3",
         "--postprocessor-args", "ffmpeg:-ac 1 -ar 16000 -b:a 64k",
-        "-o", template, url,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
+    ]
+    if cookie_text.strip():
+        cookie_path = dest_dir / ".youtube-cookies.txt"
+        cookie_path.write_text(cookie_text, encoding="utf-8")
+        os.chmod(cookie_path, 0o600)
+        args.extend(["--cookies", str(cookie_path)])
+
+    template = str(dest_dir / "youtube-audio.%(ext)s")
+    args.extend(["-o", template, url])
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=600)
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.communicate()
-        raise RuntimeError("הורדת השמע מ-YouTube חרגה מעשר דקות")
-    candidates = list(dest_dir.glob("youtube-audio.*"))
-    audio = next((p for p in candidates if p.suffix.lower() == ".mp3" and p.is_file()), None)
-    if proc.returncode != 0 or not audio or audio.stat().st_size < 1024:
-        detail = (stderr or stdout or b"").decode("utf-8", "replace")[-500:]
-        raise RuntimeError("NotebookLM לא קיבל את קישור YouTube וגם הורדת השמע החלופית נכשלה" + (f": {detail}" if detail else ""))
-    return audio
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=600)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            raise RuntimeError("הורדת השמע מ-YouTube חרגה מעשר דקות")
+
+        candidates = list(dest_dir.glob("youtube-audio.*"))
+        audio = next((p for p in candidates if p.suffix.lower() == ".mp3" and p.is_file()), None)
+        if proc.returncode != 0 or not audio or audio.stat().st_size < 1024:
+            detail = (stderr or stdout or b"").decode("utf-8", "replace")[-500:]
+            lowered = detail.lower()
+            if "sign in to confirm" in lowered or "not a bot" in lowered:
+                if not cookie_text.strip():
+                    raise RuntimeError("YouTube חסם את שרת ההורדה בבדיקת הבוטים. יש להגדיר ב-Render את YOUTUBE_COOKIES_BASE64 עם cookies תקפים של חשבון YouTube מורשה, ואז לנסות שוב.")
+                raise RuntimeError("YouTube עדיין חוסם את שרת ההורדה גם עם cookies. ייתכן שה-cookies פגו או שנדרשת הרשאה/אימות נוסף בחשבון.")
+            raise RuntimeError("NotebookLM לא קיבל את קישור YouTube וגם הורדת השמע החלופית נכשלה" + (f": {detail}" if detail else ""))
+        return audio
+    finally:
+        if cookie_path:
+            cookie_path.unlink(missing_ok=True)
 
 
 def _merge_wavs(parts: list[Path], dest: Path) -> None:
