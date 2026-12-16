@@ -4,7 +4,7 @@
 מחברות ("תיקיות"): כל מקור חדש נכנס למחברת האחרונה בסדר המספרים, למשל "שיעורים 003".
 כשהיא מלאה (SOURCE_LIMIT מקורות) נפתחת מחברת חדשה עם המספר הבא.
 
-נקודות קצה (כולן עם Authorization: Bearer BRIDGE_TOKEN, חוץ מ-/health ומ-/files):
+נקודות קצה (כולן עם Authorization: Bearer BRIDGE_TOKEN, חוץ מ-/health, /files ו-/uploads):
   POST /transcribe   {mediaUrl, title, notebookId?, notebookTitle?}   ← משימה: קובץ (שמע / מסמך) ← מקור ← טקסט מלא
   POST /sources      {url | text, title, notebookId?, notebookTitle?}  ← משימה: קישור מכל סוג / טקסט ← מקור ← טקסט מלא
   GET  /notebooks                                    ← המחברות (החדשות קודם)
@@ -15,6 +15,7 @@
   POST /studio       {notebookId, kind, sourceIds?, instructions?, language?, options?}  ← משימה: תוצר סטודיו לקובץ
   GET  /jobs/{id}                                    ← מצב משימה (גם /transcribe/{id} לתאימות)
   GET  /files/{id}?exp=&sig=                         ← הורדת קובץ התוצר (קישור חתום, HMAC עם BRIDGE_TOKEN)
+  PUT/GET /uploads/{name}?exp=&sig=                  ← הקלטה ישירות מהדפדפן / קריאה שלה (קישור חתום לקובץ אחד)
   GET  /health                                       ← {"ok": true, "auth": bool}
 
 משתני סביבה:
@@ -30,6 +31,8 @@
   STUDIO_WAIT_SECONDS    כמה זמן לחכות לתוצר סטודיו, ברירת מחדל 2700
   NOTEBOOK_LIMIT         כמה מחברות מותר בחשבון, ברירת מחדל 100 (בחשבון Pro: 500)
   CLEANUP_BATCH          כמה מחברות ישנות למחוק כשאין מקום, ברירת מחדל 5
+  UPLOAD_ORIGINS         האתרים שמותר לדפדפן להעלות מהם, ברירת מחדל https://shiur-transcripts.vercel.app
+  UPLOAD_MAX_MB / UPLOADS_TOTAL_MB / UPLOAD_HOURS  גודל חלק (25), נפח כולל (3000), שעות שמירה (24)
   CLEANUP_HOURS          כל כמה שעות לבדוק אם צריך לפנות מקום, ברירת מחדל 6
 
 מחברות ציבוריות: כל מחברת "שיעורים NNN" משותפת לכל משתמשי האתרים. כשהיא נפתחת נכתב בה פתק
@@ -55,7 +58,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from notebooklm import NotebookLMClient
 from notebooklm import auth as nlm_auth
@@ -80,6 +84,14 @@ PUBLIC_NOTE = ("מחברת ציבורית: כל משתמשי אתרי השיעו
 JOB_TTL_SECONDS = 6 * 3600
 FILES_DIR = Path(tempfile.gettempdir()) / "nlm-files"
 FILES_DIR.mkdir(parents=True, exist_ok=True)
+
+# Recordings sent straight from the browser (no storage service in between), kept only for a while
+UPLOADS_DIR = Path(tempfile.gettempdir()) / "nlm-uploads"
+UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+UPLOAD_ORIGINS = [o.strip().rstrip("/") for o in os.getenv("UPLOAD_ORIGINS", "https://shiur-transcripts.vercel.app").split(",") if o.strip()]
+UPLOAD_MAX_BYTES = int(os.getenv("UPLOAD_MAX_MB", "25")) << 20
+UPLOADS_TOTAL_BYTES = int(os.getenv("UPLOADS_TOTAL_MB", "3000")) << 20
+UPLOAD_TTL_SECONDS = float(os.getenv("UPLOAD_HOURS", "24")) * 3600
 
 JOBS: dict[str, dict] = {}
 SEM = asyncio.Semaphore(MAX_CONCURRENT)
@@ -132,6 +144,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+# only the sites themselves may send a file from the browser; the signed link is what authorizes it
+app.add_middleware(CORSMiddleware, allow_origins=UPLOAD_ORIGINS, allow_methods=["PUT"], allow_headers=["content-type"], max_age=3600)
 
 
 def require_token(authorization: str = Header(default="")) -> None:
@@ -296,6 +310,79 @@ async def _dropping_failed(c: NotebookLMClient, notebook_id: str, adding):
 
 # ---------- תמלול קובץ שמע ----------
 
+UPLOAD_NAME_RE = re.compile(r"^[0-9a-f]{32}\.[a-z0-9]{2,4}$")
+
+
+def upload_signature(action: str, name: str, exp: int) -> str:
+    """action is "put" or "get": a link that plays the file can't be used to replace it."""
+    return hmac.new(TOKEN.encode(), f"upload:{action}:{name}:{exp}".encode(), hashlib.sha256).hexdigest()
+
+
+def _check_upload(action: str, name: str, exp: int, sig: str) -> Path:
+    if not UPLOAD_NAME_RE.match(name) or Path(name).suffix not in AUDIO_TYPES:
+        raise HTTPException(status_code=400, detail="bad file name")
+    if exp < time.time() or not secrets.compare_digest(sig.encode(), upload_signature(action, name, exp).encode()):
+        raise HTTPException(status_code=403, detail="link expired or invalid")
+    return UPLOADS_DIR / name
+
+
+def _own_upload(url: str) -> Path | None:
+    """The local file behind one of this server's own signed links, whatever host name it was made with."""
+    try:
+        u = httpx.URL(url)
+        if not u.path.startswith("/uploads/"):
+            return None
+        return _check_upload("get", u.path.removeprefix("/uploads/"), int(u.params.get("exp", "0")), u.params.get("sig", ""))
+    except (HTTPException, httpx.InvalidURL, ValueError):
+        return None
+
+
+def _purge_uploads() -> int:
+    """Drops expired recordings; returns how many bytes the rest take."""
+    total = 0
+    for f in UPLOADS_DIR.iterdir():
+        try:
+            st = f.stat()
+            if st.st_mtime < time.time() - UPLOAD_TTL_SECONDS:
+                f.unlink()
+            else:
+                total += st.st_size
+        except FileNotFoundError:
+            pass
+    return total
+
+
+@app.put("/uploads/{name}")
+async def upload(name: str, exp: int, sig: str, request: Request):
+    dest = _check_upload("put", name, exp, sig)
+    if _purge_uploads() > UPLOADS_TOTAL_BYTES:
+        raise HTTPException(status_code=507, detail="no room for more uploads right now")
+    tmp = UPLOADS_DIR / f"{uuid.uuid4().hex}.part"
+    size = 0
+    try:
+        with tmp.open("wb") as fh:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > UPLOAD_MAX_BYTES:
+                    raise HTTPException(status_code=413, detail="file too big")
+                fh.write(chunk)
+        if not size:
+            raise HTTPException(status_code=400, detail="empty file")
+        tmp.replace(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {"ok": True, "size": size}
+
+
+# the lesson's player, and ivrit.ai when NotebookLM fails, read the recording from here
+@app.get("/uploads/{name}")
+async def uploaded(name: str, exp: int, sig: str):
+    path = _check_upload("get", name, exp, sig)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="file is gone")
+    return FileResponse(path, media_type=AUDIO_TYPES[path.suffix])
+
+
 class TranscribeRequest(BaseModel):
     mediaUrl: str
     title: str = "lesson"
@@ -326,6 +413,12 @@ def _audio_ext(content_type: str, url: str) -> str:
 
 
 async def _download(http: httpx.AsyncClient, url: str, dest: Path) -> str:
+    own = _own_upload(url)
+    if own:
+        if not own.exists():
+            raise RuntimeError("הקובץ שהועלה כבר לא בשרת. העלו אותו שוב.")
+        await asyncio.to_thread(shutil.copyfile, own, dest)
+        return AUDIO_TYPES.get(own.suffix, "")
     async with http.stream("GET", url) as resp:
         resp.raise_for_status()
         content_type = resp.headers.get("content-type", "").split(";")[0].strip().lower()
@@ -452,7 +545,7 @@ async def transcribe(req: TranscribeRequest):
     if req.join not in (None, "bytes", "wav"):
         raise HTTPException(status_code=400, detail="join must be bytes or wav")
     for u in urls:
-        if not any(u.startswith(p) for p in ALLOWED_PREFIXES):
+        if not _own_upload(u) and not any(u.startswith(p) for p in ALLOWED_PREFIXES):
             raise HTTPException(status_code=400, detail="mediaUrl is not under the allowed origin")
     c = client()
 
@@ -823,6 +916,6 @@ async def notebook_artifacts(notebook_id: str):
 @app.get("/health")
 async def health():
     # the reason a login failed (exception text only, never credentials) helps fix it from afar
-    return {"ok": True, "auth": app.state.client is not None, "mode": app.state.auth_mode,
+    return {"ok": True, "uploads": True, "auth": app.state.client is not None, "mode": app.state.auth_mode,
             "ffmpeg": shutil.which("ffmpeg") is not None, "youtubeFallback": shutil.which("yt-dlp") is not None,
             **({"error": app.state.auth_error} if app.state.client is None and app.state.auth_error else {})}
