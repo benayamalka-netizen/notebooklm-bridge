@@ -676,6 +676,14 @@ class ChatRequest(BaseModel):
     question: str
     sourceIds: list[str] | None = None
     conversationId: str | None = None
+    # an answer that would wait behind this many questions in the same notebook is refused at once (429 busy),
+    # so a site can do the work another way instead of waiting
+    maxWaiting: int | None = None
+
+
+# questions per notebook that are being answered or waiting: NotebookLM answers one at a time in a notebook
+PENDING: dict[str, int] = {}
+QUOTA_RE = re.compile(r"exhaust|quota|rate.?limit|RESOURCE_EXHAUSTED|too many", re.I)
 
 
 async def _while_connected(request: Request, work):
@@ -697,7 +705,25 @@ async def _while_connected(request: Request, work):
 @app.post("/chat", dependencies=[Depends(require_token)])
 async def chat(req: ChatRequest, request: Request):
     c = client()
-    r = await _while_connected(request, c.chat.ask(req.notebookId, req.question, source_ids=req.sourceIds or None, conversation_id=req.conversationId))
+    waiting = PENDING.get(req.notebookId, 0)
+    if req.maxWaiting is not None and waiting >= req.maxWaiting:
+        raise HTTPException(status_code=429, detail=f"busy: {waiting} questions ahead")
+    PENDING[req.notebookId] = waiting + 1
+    try:
+        r = await _while_connected(request, c.chat.ask(req.notebookId, req.question, source_ids=req.sourceIds or None, conversation_id=req.conversationId))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # NotebookLM's usage quota (renewed every 5 hours and every week) is used up: say so plainly
+        if QUOTA_RE.search(str(exc)):
+            raise HTTPException(status_code=429, detail=f"quota: {str(exc)[:200]}")
+        raise
+    finally:
+        left = PENDING.get(req.notebookId, 1) - 1
+        if left > 0:
+            PENDING[req.notebookId] = left
+        else:
+            PENDING.pop(req.notebookId, None)
     # which source each citation [n] in the answer points to, so a site can name the lesson it came from
     refs = []
     for ref in getattr(r, "references", None) or []:
