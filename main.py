@@ -678,10 +678,26 @@ class ChatRequest(BaseModel):
     conversationId: str | None = None
 
 
+async def _while_connected(request: Request, work):
+    """מריץ את השאלה, ומבטל אותה אם מי ששאל כבר ניתק. הספרייה עונה על שאלה אחת בכל פעם במחברת,
+    ולכן שאלה שאיש לא מחכה לה הייתה מעכבת את כל השאלות שאחריה."""
+    task = asyncio.ensure_future(work)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=1.0)
+            if done:
+                return task.result()
+            if await request.is_disconnected():
+                raise HTTPException(status_code=499, detail="client disconnected")
+    finally:
+        if not task.done():
+            task.cancel()
+
+
 @app.post("/chat", dependencies=[Depends(require_token)])
-async def chat(req: ChatRequest):
+async def chat(req: ChatRequest, request: Request):
     c = client()
-    r = await c.chat.ask(req.notebookId, req.question, source_ids=req.sourceIds or None, conversation_id=req.conversationId)
+    r = await _while_connected(request, c.chat.ask(req.notebookId, req.question, source_ids=req.sourceIds or None, conversation_id=req.conversationId))
     # which source each citation [n] in the answer points to, so a site can name the lesson it came from
     refs = []
     for ref in getattr(r, "references", None) or []:
